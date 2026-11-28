@@ -1,0 +1,8 @@
+# 设计参考图，不入库（约 9.6 MB）
+refs/
+
+# 系统 / 编辑器杂项
+Thumbs.db
+desktop.ini
+.DS_Store
+*.tmp
