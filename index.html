@@ -739,6 +739,8 @@
     border-radius:9px;
     border:1px solid transparent;
     cursor:pointer;
+    touch-action:manipulation;
+    -webkit-tap-highlight-color:transparent;
     font-size:12px;
     font-weight:700;
     letter-spacing:.025em;
@@ -1120,8 +1122,8 @@
     .canvas-help{display:none}
     .zoom-hud{right:8px;bottom:8px;padding:2px}
     .zoom-hud button{min-width:34px;min-height:34px;font-size:13px}
-    .zoom-hud .zoom-label{min-width:40px;font-size:9px}
-    .zoom-hud .zoom-reset{min-width:40px;font-size:8.5px}
+    .zoom-hud .zoom-label{flex:0 0 46px;min-width:46px;white-space:nowrap;font-size:9px}
+    .zoom-hud .zoom-reset{min-width:42px;font-size:9px}
     .legend{gap:8px 10px;padding-top:9px;font-size:9px}
     .legend .legend-tip{display:none}
     .panel{padding:13px}
@@ -1498,6 +1500,7 @@
       dragIndex: -1,
       n: N_DEFAULT,
       ball: { s: 0, running: false, finished: false, v: 0, u: 0 },
+      lastFrame: 0,
       cursor: '',
       view: {
         zoom: 1,
@@ -2484,8 +2487,15 @@
     };
 
     window.draw = function () {
-      // 切后台回来时 deltaTime 可能很大；上限 0.05 s 防止小球瞬移
-      const dt = clamp((deltaTime || 0) / 1000, 0, 0.05);
+      // 用 performance.now() 自己算 dt：不依赖 p5 的 deltaTime，
+      // 避免个别浏览器在切后台 / 省电模式下 deltaTime 为 0 导致小球不动。
+      const now = (window.performance && performance.now)
+        ? performance.now()
+        : Date.now();
+      const dt = state.lastFrame
+        ? clamp((now - state.lastFrame) / 1000, 0, 0.05)
+        : 0;
+      state.lastFrame = now;
 
       state.view.cssScale = canvasCssScale();
       drawBackdrop();
@@ -2505,8 +2515,22 @@
       updateCursor();
     };
 
+    // p5 的触摸事件只在画布上生效。
+    // 否则点页面上的按钮时，p5 可能对 touchstart preventDefault，把 click 吞掉。
+    function isCanvasTarget(event) {
+      const canvas = drawingContext && drawingContext.canvas;
+      return !event || !event.target || event.target === canvas;
+    }
+
+    // 鼠标事件：点在按钮 / 滑块等控件上时交给浏览器，不当作画布拖拽。
+    function isInteractiveTarget(target) {
+      return !!(target && target.closest &&
+        target.closest('button, input, label, a, select, textarea'));
+    }
+
     // p5 事件：鼠标
-    window.mousePressed = function () {
+    window.mousePressed = function (event) {
+      if (isInteractiveTarget(event && event.target)) return true;
       if (mouseX < 0 || mouseX > W || mouseY < 0 || mouseY > H) return true;
       return onPointerDown();
     };
@@ -2529,7 +2553,8 @@
     };
 
     // p5 事件：触摸（移动端拖拽；p5 会把触摸坐标同步到 mouseX / mouseY）
-    window.touchStarted = function () {
+    window.touchStarted = function (event) {
+      if (!isCanvasTarget(event)) return true;
       return onPointerDown();
     };
     window.touchMoved = function () {
@@ -2554,38 +2579,102 @@
     });
 
     /* ── 11. UI 控件 ──────────────────────────────────────────── */
-    initCalcUI();
-    ui.nSlider.value = String(sliderFromN(state.n));
-    updateZoomUI();
-
-    ui.nSlider.addEventListener('input', () => {
-      state.n = nFromSlider(ui.nSlider.value);
-      updateRiemann();
-      updateStaticUI();
-    });
-
-    ui.zoomIn.addEventListener('click', () => zoomAt(1.25, W / 2, H / 2));
-    ui.zoomOut.addEventListener('click', () => zoomAt(1 / 1.25, W / 2, H / 2));
-    ui.zoomReset.addEventListener('click', resetView);
-
-    ui.startBtn.addEventListener('click', () => {
-      if (state.ball.running) return;
-      if (state.ball.finished || state.ball.s >= state.totalLength - 1e-6) {
-        state.ball.s = 0;
+    // 先绑定按钮，再初始化计算区：即使某块初始化出错，按钮也不会整体失效。
+    function startRide() {
+      const ball = state.ball;
+      if (ball.running) return;
+      if (ball.finished || ball.s >= state.totalLength - 1e-6) {
+        ball.s = 0;
       }
-      state.ball.running = true;
-      state.ball.finished = false;
-      state.ball.v = 0;
+      ball.running = true;
+      ball.finished = false;
+      ball.v = 0;
       syncRideButton();
-    });
+      if (state.segments.length) updateLiveUI();
+    }
 
-    ui.resetBtn.addEventListener('click', () => {
+    function resetRide() {
       state.ball.s = 0;
       state.ball.running = false;
       state.ball.finished = false;
       state.ball.v = 0;
       syncRideButton();
-    });
+      if (state.segments.length) updateLiveUI();
+    }
+
+    /**
+     * 同时支持鼠标 click、触屏 touchend 和键盘回车。
+     * 触屏上 p5 的全局 touch 事件可能把 click 吞掉，touchend 兜底；
+     * 450ms 去重避免同一次点击触发两遍。
+     */
+    function bindPress(el, fn) {
+      if (!el) return;
+      let last = 0;
+      let startX = 0;
+      let startY = 0;
+      let startT = 0;
+      let moved = false;
+
+      const fire = (event) => {
+        if (event) {
+          if (event.cancelable) event.preventDefault();
+          event.stopPropagation();
+        }
+        const now = Date.now();
+        if (now - last < 450) return;
+        last = now;
+        fn();
+      };
+
+      el.addEventListener('click', fire);
+
+      // 触屏兜底：记录起点，滑动超过 12px 视为滚动页面，不误触发按钮
+      el.addEventListener('touchstart', (event) => {
+        const t = event.changedTouches && event.changedTouches[0];
+        if (!t) return;
+        startX = t.clientX;
+        startY = t.clientY;
+        startT = Date.now();
+        moved = false;
+      }, { passive: true });
+
+      el.addEventListener('touchmove', (event) => {
+        const t = event.changedTouches && event.changedTouches[0];
+        if (!t) return;
+        if (Math.hypot(t.clientX - startX, t.clientY - startY) > 12) moved = true;
+      }, { passive: true });
+
+      el.addEventListener('touchend', (event) => {
+        if (moved || (startT && Date.now() - startT > 700)) return;
+        fire(event);
+      }, { passive: false });
+    }
+
+    bindPress(ui.startBtn, startRide);
+    bindPress(ui.resetBtn, resetRide);
+    bindPress(ui.zoomIn, () => zoomAt(1.25, W / 2, H / 2));
+    bindPress(ui.zoomOut, () => zoomAt(1 / 1.25, W / 2, H / 2));
+    bindPress(ui.zoomReset, resetView);
+
+    try {
+      initCalcUI();
+      if (ui.nSlider) ui.nSlider.value = String(sliderFromN(state.n));
+      updateZoomUI();
+    } catch (err) {
+      console.error('初始化计算区失败：', err);
+    }
+
+    if (ui.nSlider) {
+      ui.nSlider.addEventListener('input', () => {
+        state.n = nFromSlider(ui.nSlider.value);
+        updateRiemann();
+        updateStaticUI();
+      });
+      // 不让 p5 的全局触摸 / 鼠标事件插手滑块拖动
+      ['pointerdown', 'touchstart', 'mousedown'].forEach((type) => {
+        ui.nSlider.addEventListener(type, (event) => event.stopPropagation(), { passive: true });
+      });
+    }
 
     // 页脚库状态：math.js 缺失时明确显示降级，不阻塞交互
     if (ui.libStatus) {
